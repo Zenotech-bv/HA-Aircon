@@ -1,0 +1,241 @@
+blueprint:
+  name: AC Sleep Timer
+  description: >
+    Countdown auto-off timer for an air conditioner, with a dashboard card.
+    Tap the card icon to enable/disable. When enabled and the AC is running the
+    countdown starts and turns the AC off at zero. Disabling pauses the countdown
+    (the AC keeps running); re-enabling resumes from where it paused. The +/- on
+    the card walk a 5/10/15-then-15-minute ladder, and adjust a running countdown
+    by rounding to the nearest mark. One blueprint, reused per room: fix it here
+    and every room updates.
+  domain: automation
+  author: Matt
+  input:
+    climate_entity:
+      name: Climate (AC) entity
+      description: The air conditioner this timer controls.
+      selector:
+        entity:
+          filter:
+            domain: climate
+    enabled_boolean:
+      name: Enable toggle (input_boolean)
+      description: Per-room input_boolean that turns the timer on/off.
+      selector:
+        entity:
+          filter:
+            domain: input_boolean
+    minutes_number:
+      name: Set-minutes (input_number)
+      description: Per-room input_number holding the set duration in minutes.
+      selector:
+        entity:
+          filter:
+            domain: input_number
+    timer_entity:
+      name: Timer
+      description: Per-room timer that runs the countdown.
+      selector:
+        entity:
+          filter:
+            domain: timer
+    display_text:
+      name: Display text (input_text)
+      description: Per-room input_text the card reads for the live mm:ss / minutes display.
+      selector:
+        entity:
+          filter:
+            domain: input_text
+
+mode: queued
+max: 10
+
+variables:
+  climate_entity: !input climate_entity
+  enabled_boolean: !input enabled_boolean
+  minutes_number: !input minutes_number
+  timer_entity: !input timer_entity
+  display_text: !input display_text
+
+triggers:
+  # AC turns on or changes mode while running
+  - trigger: state
+    entity_id: !input climate_entity
+    id: ac_state_change
+  # Timer finished naturally -> turn AC off
+  - trigger: event
+    event_type: timer.finished
+    id: timer_finished
+  # Enable toggle flipped
+  - trigger: state
+    entity_id: !input enabled_boolean
+    to: "on"
+    id: enabled
+  - trigger: state
+    entity_id: !input enabled_boolean
+    to: "off"
+    id: disabled
+  # Per-second live display tick
+  - trigger: time_pattern
+    seconds: "/1"
+    id: tick
+  # State changes that should refresh the (non-active) display
+  - trigger: state
+    entity_id: !input timer_entity
+    id: timer_state
+  - trigger: state
+    entity_id: !input minutes_number
+    id: minutes_changed
+
+conditions: []
+
+actions:
+  - choose:
+      # ---------- AC state change: start / restart / cancel ----------
+      - conditions:
+          - condition: trigger
+            id: ac_state_change
+          - "{{ trigger.from_state.state != trigger.to_state.state }}"
+        sequence:
+          - choose:
+              # AC turned off while a countdown was running/paused -> cancel
+              - conditions:
+                  - "{{ trigger.to_state.state in ['off','unavailable','unknown'] }}"
+                  - "{{ states(timer_entity) in ['active','paused'] }}"
+                sequence:
+                  - action: timer.cancel
+                    target:
+                      entity_id: !input timer_entity
+            # AC turned on / changed mode while enabled and minutes>0 -> (re)start
+            default:
+              - choose:
+                  - conditions:
+                      - "{{ trigger.to_state.state not in ['off','unavailable','unknown'] }}"
+                      - "{{ is_state(enabled_boolean, 'on') }}"
+                      - "{{ states(minutes_number) | int > 0 }}"
+                    sequence:
+                      - action: timer.start
+                        target:
+                          entity_id: !input timer_entity
+                        data:
+                          duration: "{{ (states(minutes_number) | int) * 60 }}"
+
+      # ---------- Timer finished: turn AC off (with verify/retry) ----------
+      - conditions:
+          - condition: trigger
+            id: timer_finished
+          - "{{ trigger.event.data.entity_id == timer_entity }}"
+        sequence:
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: !input climate_entity
+            data:
+              hvac_mode: "off"
+          - delay:
+              seconds: 2
+          - if:
+              - "{{ not is_state(climate_entity, 'off') }}"
+            then:
+              - action: climate.set_hvac_mode
+                target:
+                  entity_id: !input climate_entity
+                data:
+                  hvac_mode: "off"
+              - delay:
+                  seconds: 2
+              - if:
+                  - "{{ not is_state(climate_entity, 'off') }}"
+                then:
+                  - action: climate.set_hvac_mode
+                    target:
+                      entity_id: !input climate_entity
+                    data:
+                      hvac_mode: "off"
+
+      # ---------- Enable toggle ON ----------
+      - conditions:
+          - condition: trigger
+            id: enabled
+        sequence:
+          - choose:
+              # Resume a paused timer
+              - conditions:
+                  - "{{ states(timer_entity) == 'paused' }}"
+                sequence:
+                  - action: timer.start
+                    target:
+                      entity_id: !input timer_entity
+                  - action: input_text.set_value
+                    target:
+                      entity_id: !input display_text
+                    data:
+                      value: >
+                        {% set rem = [(as_timestamp(state_attr(timer_entity,'finishes_at')) - as_timestamp(now())) | int, 0] | max %}
+                        {% if rem > 3600 %}{{ (rem / 60) | round(0,'ceil') | int }}{% else %}{{ '%02d:%02d' % (rem // 60, rem % 60) }}{% endif %}
+              # AC already running and idle timer -> start fresh
+              - conditions:
+                  - "{{ states(timer_entity) == 'idle' }}"
+                  - "{{ not is_state(climate_entity, 'off') and states(climate_entity) not in ['unavailable','unknown'] }}"
+                  - "{{ states(minutes_number) | int > 0 }}"
+                sequence:
+                  - action: timer.start
+                    target:
+                      entity_id: !input timer_entity
+                    data:
+                      duration: "{{ (states(minutes_number) | int) * 60 }}"
+
+      # ---------- Enable toggle OFF ----------
+      - conditions:
+          - condition: trigger
+            id: disabled
+          - "{{ states(timer_entity) == 'active' }}"
+        sequence:
+          - action: timer.pause
+            target:
+              entity_id: !input timer_entity
+
+      # ---------- Per-second live display tick (only while active) ----------
+      - conditions:
+          - condition: trigger
+            id: tick
+          - "{{ states(timer_entity) == 'active' }}"
+        sequence:
+          - action: input_text.set_value
+            target:
+              entity_id: !input display_text
+            data:
+              value: >
+                {% set rem = [(as_timestamp(state_attr(timer_entity,'finishes_at')) - as_timestamp(now())) | int, 0] | max %}
+                {% if rem > 3600 %}{{ (rem / 60) | round(0,'ceil') | int }}{% else %}{{ '%02d:%02d' % (rem // 60, rem % 60) }}{% endif %}
+
+      # ---------- Display refresh on timer/minutes change (non-active only) ----------
+      - conditions:
+          - condition: trigger
+            id: timer_state
+          - "{{ states(timer_entity) == 'paused' }}"
+        sequence:
+          - action: input_text.set_value
+            target:
+              entity_id: !input display_text
+            data:
+              value: >
+                {% set r = state_attr(timer_entity,'remaining') %}
+                {% set p = r.split(':') %}
+                {% set rem = (p[0]|int)*3600 + (p[1]|int)*60 + (p[2]|float|round(0,'floor')|int) %}
+                {% if rem > 3600 %}{{ (rem / 60) | round(0,'ceil') | int }}{% else %}{{ '%02d:%02d' % (rem // 60, rem % 60) }}{% endif %}
+
+      - conditions:
+          - condition: or
+            conditions:
+              - condition: trigger
+                id: minutes_changed
+              - "{{ trigger.id == 'timer_state' and states(timer_entity) in ['idle','unavailable','unknown'] }}"
+          - "{{ states(timer_entity) != 'active' }}"
+        sequence:
+          - action: input_text.set_value
+            target:
+              entity_id: !input display_text
+            data:
+              value: >
+                {% set m = states(minutes_number) | int %}
+                {% if m > 60 %}{{ m }}{% else %}{{ '%02d:00' % m }}{% endif %}
